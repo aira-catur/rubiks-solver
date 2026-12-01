@@ -265,7 +265,7 @@ function solveDirected(cubie, cap) {
         for (const s of sols) {
           let c2 = cubie; for (const m of s) c2 = applyMove(c2, m);
           const p2 = solvePhase2(c2, 24);
-          if (p2) { best = s.concat(p2); break outer; }
+          if (p2) { best = mergeMoves(s.concat(p2)); break outer; }
         }
       }
     }
@@ -280,12 +280,17 @@ function solveDirected(cubie, cap) {
         if (nodes >= nodeCap) break;
         path1Len = dd;
         const sols = [];
-        phase1Search(tw, fl, sl, dd, -1, (p) => { sols.push(Array.from(p.slice(0, dd))); return sols.length >= 160; });
+        phase1Search(tw, fl, sl, dd, -1, (p) => { sols.push(Array.from(p.slice(0, dd))); return sols.length >= 3000; });
+        const scored = [];
         for (const s of sols) {
-          if (nodes >= nodeCap) break;
           let c2 = cubie; for (const m of s) c2 = applyMove(c2, m);
+          scored.push({ s, c2, lb: phase2Heu(cornerCoord(c2), udEdgeCoord(c2), slicePermCoord(c2)) });
+        }
+        scored.sort((a, b) => a.lb - b.lb);
+        for (const { s, c2 } of scored) {
+          if (nodes >= nodeCap) break;
           const p2 = solvePhase2(c2, target - dd);
-          if (p2 && s.length + p2.length < best.length) { best = s.concat(p2); improved = true; break; }
+          if (p2) { const cand = mergeMoves(s.concat(p2)); if (cand.length < best.length) { best = cand; improved = true; break; } }
         }
         if (improved) break;
       }
@@ -294,18 +299,100 @@ function solveDirected(cubie, cap) {
   return best;
 }
 const invMove = (m) => m - (m % 3) + (2 - (m % 3));
+// Merge adjacent same-face turns (R followed by R2 is R'); never changes the cube, only the length.
+function mergeMoves(arr) {
+  const out = [];
+  for (const m of arr) {
+    const f = (m / 3) | 0, p = (m % 3) + 1;
+    if (out.length && ((out[out.length - 1] / 3) | 0) === f) {
+      const q = (out.pop() % 3) + 1;
+      const t = (p + q) % 4;
+      if (t) out.push(f * 3 + t - 1);
+    } else out.push(m);
+  }
+  return out;
+}
 // Solve a cube in both directions: the cube itself, then its inverse (whose solution inverts back).
 // The forward direction gets the first share of the remaining budget; the inverse gets the rest.
 function solveCube(cubie) {
   const startNodes = nodes;
   const total = cubeCap - startNodes;
-  const fwd = solveDirected(cubie, startNodes + Math.floor(total * 0.55));
-  const invSol = solveDirected(invertCube(cubie), cubeCap);
-  let inv = null;
-  if (invSol) { inv = invSol.slice().reverse().map(invMove); }
-  if (fwd && inv) return inv.length < fwd.length ? inv : fwd;
-  return fwd || inv;
+  // Directed problems: each frame x {forward, inverse}, as {cubeInFrame, mapBack}.
+  const probs = [];
+  for (const fr of FRAMES) {
+    const cf = conjState(fr, cubie);
+    probs.push({ c: cf, map: (sol) => unframeMoves(fr, sol) });
+    const ci = invertCube(cf);
+    probs.push({ c: ci, map: (sol) => unframeMoves(fr, sol.slice().reverse().map(invMove)) });
+  }
+  let best = null;
+  const consider = (sol, map) => {
+    if (!sol) return;
+    const m = mergeMoves(map(sol));
+    if (!best || m.length < best.length) best = m;
+  };
+  // Greedy pass over all six directions (cheap), then improvement rounds with growing caps.
+  for (const p of probs) consider(solveDirected(p.c, Math.min(nodes + 3_000_000, cubeCap)), p.map);
+  let share = Math.floor(total * 0.18);
+  while (nodes < cubeCap && share > 0) {
+    for (const p of probs) {
+      if (nodes >= cubeCap) break;
+      consider(solveDirected(p.c, Math.min(nodes + share, cubeCap)), p.map);
+    }
+    share = Math.floor(share * 1.8);
+  }
+  return best;
 }
+
+
+// ---------------------------------------------------------------- whole-cube rotations (extra two-phase axes)
+// Corner/edge position coordinates (x: R+, y: U+, z: F+).
+const POS_C = [[1,1,1],[-1,1,1],[-1,1,-1],[1,1,-1],[1,-1,1],[-1,-1,1],[-1,-1,-1],[1,-1,-1]];
+const POS_E = [[1,1,0],[0,1,1],[-1,1,0],[0,1,-1],[1,-1,0],[0,-1,1],[-1,-1,0],[0,-1,-1],[1,0,1],[-1,0,1],[-1,0,-1],[1,0,-1]];
+const FACE_NORM = { U: [0,1,0], D: [0,-1,0], R: [1,0,0], L: [-1,0,0], F: [0,0,1], B: [0,0,-1] };
+const eq3 = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+// The cubie state of the solved cube after a physical rotation M (v -> M v): position i receives the
+// cubie whose home position q satisfies M coord(q) = coord(i); its primary sticker (U/D colour for
+// corners and UD edges, F/B colour for slice edges) lands on the face whose normal is M * (home normal).
+function rotationCube(M) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let i = 0; i < 8; i++) {
+    let q = -1;
+    for (let j = 0; j < 8; j++) if (eq3(M(POS_C[j]), POS_C[i])) { q = j; break; }
+    cp[i] = q;
+    const homeN = [0, POS_C[q][1], 0];
+    const n = M(homeN);
+    for (let o = 0; o < 3; o++) if (eq3(FACE_NORM[FACES[(CORNER_FACELET[i][o] / 9) | 0]], n)) { co[i] = o; break; }
+  }
+  for (let i = 0; i < 12; i++) {
+    let q = -1;
+    for (let j = 0; j < 12; j++) if (eq3(M(POS_E[j]), POS_E[i])) { q = j; break; }
+    ep[i] = q;
+    const hn = POS_E[q][1] !== 0 ? [0, POS_E[q][1], 0] : [0, 0, POS_E[q][2]];
+    const n = M(hn);
+    eo[i] = eq3(FACE_NORM[FACES[(EDGE_FACELET[i][0] / 9) | 0]], n) ? 0 : 1;
+  }
+  return { cp, co, ep, eo };
+}
+const sameCubie = (a, b) => a.cp.join() === b.cp.join() && a.ep.join() === b.ep.join() && a.co.join() === b.co.join() && a.eo.join() === b.eo.join();
+// For a rotation rho: the state in the rotated frame is conj(c) = rho^-1 * c * rho, and a rotated-frame
+// move j equals the original-frame move conjMove[j] = rho * move_j * rho^-1 (matched against MOVES).
+function frameFor(rho) {
+  const inv = invertCube(rho);
+  const conjMove = new Array(18);
+  for (let j = 0; j < 18; j++) {
+    const t = multiply(multiply(rho, MOVES[j]), inv);
+    for (let k = 0; k < 18; k++) if (sameCubie(t, MOVES[k])) { conjMove[j] = k; break; }
+  }
+  return { rho, inv, conjMove };
+}
+const FRAMES = [
+  null, // identity
+  frameFor(rotationCube(([x, y, z]) => [x, -z, y])),  // axis: U/D -> F/B
+  frameFor(rotationCube(([x, y, z]) => [-y, x, z])),  // axis: U/D -> R/L
+];
+function conjState(fr, c) { return fr ? multiply(multiply(fr.inv, c), fr.rho) : c; }
+function unframeMoves(fr, moves) { return fr ? moves.map(m => fr.conjMove[m]) : moves; }
 
 // ---------------------------------------------------------------- main
 const MOVE_NAME = [];
@@ -319,8 +406,8 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(I).sort();
 // One shared work budget across the set: greedy passes are cheap; the budget feeds the improvement loops.
-nodeBudget = 120_000_000;
-const PER_CUBE_NODES = 12_000_000;
+nodeBudget = 320_000_000;
+const PER_CUBE_NODES = 32_000_000;
 let cubeIndex = 0;
 for (const id of ids) {
   cubeCap = Math.min(nodeBudget, (cubeIndex + 1) * PER_CUBE_NODES);
